@@ -1,4 +1,23 @@
+require "tmpdir"
+require "fileutils"
+
 default_platform(:ios)
+
+# Xcode's export step runs /usr/bin/rsync (openrsync), which starts its local "server" as `rsync`
+# from PATH. Homebrew's GNU rsync there rejects openrsync's --extended-attributes and the export
+# dies "exportArchive Copy failed" (exit 70). iOS exports only. Put a dir holding only
+# rsync -> /usr/bin/rsync first on PATH for the build; the rest of PATH is kept. A no-op on CI
+# runners, which have no Homebrew rsync. (Same fix as RainFlare 81a535c.)
+def with_system_rsync
+  shim = Dir.mktmpdir("ff-system-rsync")
+  File.symlink("/usr/bin/rsync", File.join(shim, "rsync"))
+  old_path = ENV.fetch("PATH")
+  ENV["PATH"] = "#{shim}:#{old_path}"
+  yield
+ensure
+  ENV["PATH"] = old_path if old_path
+  FileUtils.rm_rf(shim) if shim
+end
 
 # Apple auth for all lanes: the App Store Connect API key (App Manager role), so
 # match/pilot/deliver run in CI with no Apple ID password and no 2FA. The key's
@@ -84,14 +103,16 @@ platform :ios do
     # Build settings (scheme, project, export_method, output) live in Gymfile.
     # export_options pins the provisioning profile to match's default name so the
     # export is deterministic and never falls back to automatic signing.
-    build_app(
-      xcargs: "CURRENT_PROJECT_VERSION=#{next_build}",
-      export_options: {
-        provisioningProfiles: {
-          "dev.flatfold" => "match AppStore dev.flatfold",
+    with_system_rsync do
+      build_app(
+        xcargs: "CURRENT_PROJECT_VERSION=#{next_build}",
+        export_options: {
+          provisioningProfiles: {
+            "dev.flatfold" => "match AppStore dev.flatfold",
+          },
         },
-      },
-    )
+      )
+    end
 
     # skip_waiting_for_build_processing: return as soon as the upload is accepted;
     # Apple's server-side processing (and any TestFlight distribution) happens
@@ -174,6 +195,8 @@ platform :mac do
       profile_name: "match AppStore dev.flatfold catalyst",
     )
 
+    # No with_system_rsync here: a Mac Catalyst export makes no rsync call (checked 2026-12-15, the
+    # 2026-08-10 archive exports a .pkg with Homebrew rsync first on PATH), unlike the iOS export.
     build_app(
       scheme: "App",
       destination: "generic/platform=macOS,variant=Mac Catalyst",
